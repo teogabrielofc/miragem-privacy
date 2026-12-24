@@ -13,6 +13,12 @@
 #   - Firewall (sessao/RAM): cadeia MIRAGEM_PRIVACY (IPv4+IPv6) em OUTPUT que
 #     rejeita payloads contendo os hostnames (SNI/Host TCP 80/443 e QUIC UDP
 #     443), liberando loopback/LAN/link-local/multicast e o resto do trafego.
+#     Degradacao segura para Roku OS 15.3.4 (build 2402): se o match
+#     xt_string nao existir no kernel, a cadeia IPv4 fica em modo sinkhole
+#     (RETURN para loopback/LAN/multicast + bloqueio de 127.0.0.2) e
+#     hosts/DNS/LinkDB seguem ativos; se REJECT nao existir usa DROP; se a
+#     tabela ip6tables nao existir, IPv6 e' pulado sem falhar o apply.
+#     15.0.4 (com xt_string/REJECT/ip6tables) continua no modo completo.
 #   - LinkDB (PERSISTENTE no NVRAM real/yaffs): acessa /nvram/system.conf.db
 #     real sem desmontar o overlay de sessao do apps.sh via bind alias somente
 #     do diretorio /nvram em /tmp/miragem/privacy/nvram-real (bind simples nao
@@ -46,8 +52,10 @@ LINKDBEDIT=/bin/linkdbedit
 CHAIN=MIRAGEM_PRIVACY
 CHAIN6=MIRAGEM_PRIVACY6
 
-# Preenchidos por real_db_begin()/real_db_end().
-REAL_DB=$REAL_MNT/system.conf.db
+# Preenchidos por real_db_begin()/real_db_end(). Quando nao ha overlay sobre
+# /nvram/system.conf.db (ex.: 15.3.4 sem overlay ativo), REAL_DB e' o proprio
+# LINKDB e nenhum bind alias e' criado.
+REAL_DB=$LINKDB
 REAL_READY=0
 
 OP="${1:-${MODE:-status}}"
@@ -157,34 +165,58 @@ is_mounted_at() { # $1=mountpoint
     awk -v m="$1" '$5==m{found=1} END{exit !found}' /proc/self/mountinfo 2>/dev/null
 }
 
+linkdb_overlay_present() { # true se /nvram/system.conf.db tem mount overlay proprio
+    is_mounted_at "$LINKDB"
+}
+
 real_db_begin() {
+    REAL_DB=$LINKDB
+    REAL_READY=0
+    # Sem overlay em /nvram/system.conf.db o arquivo e' diretamente o yaffs
+    # real: opera nele sem alias (evita locks/cache por caminho diferentes do
+    # liblinkdb entre alias e caminho canonico).
+    if ! linkdb_overlay_present; then
+        if [ -f "$LINKDB" ]; then
+            REAL_READY=1
+            return 0
+        fi
+        log "LinkDB real ausente em $LINKDB"
+        return 1
+    fi
     mkdir_run
+    REAL_DB=$REAL_MNT/system.conf.db
     if is_mounted_at "$REAL_MNT"; then
         if is_yaffs_alias "$REAL_MNT"; then
+            REAL_DB=$REAL_MNT/system.conf.db
             REAL_READY=1
             return 0
         fi
         log "alias $REAL_MNT ocupado por mount inesperado; nao usando"
+        REAL_DB=$LINKDB
         REAL_READY=0
         return 1
     fi
-    mkdir -p "$REAL_MNT" 2>/dev/null || { log "nao criei $REAL_MNT"; REAL_READY=0; return 1; }
+    mkdir -p "$REAL_MNT" 2>/dev/null || { log "nao criei $REAL_MNT"; REAL_DB=$LINKDB; REAL_READY=0; return 1; }
     # Bind simples de /nvram: NAO propaga o substream bind do overlay em
     # /nvram/system.conf.db, entao $REAL_DB aponta para o arquivo yaffs real.
     if ! mount --bind /nvram "$REAL_MNT" 2>/dev/null; then
         log "mount --bind /nvram $REAL_MNT falhou (superroot ativo?)"
+        REAL_DB=$LINKDB
         REAL_READY=0
         return 1
     fi
     if ! is_yaffs_alias "$REAL_MNT"; then
         log "alias $REAL_MNT nao confirmou yaffs /dev/mtdblock3; desmontando"
         umount "$REAL_MNT" 2>/dev/null || umount -l "$REAL_MNT" 2>/dev/null || true
+        REAL_DB=$LINKDB
         REAL_READY=0
         return 1
     fi
+    REAL_DB=$REAL_MNT/system.conf.db
     if ! [ -f "$REAL_DB" ]; then
         log "LinkDB real ausente em $REAL_DB"
         umount "$REAL_MNT" 2>/dev/null || umount -l "$REAL_MNT" 2>/dev/null || true
+        REAL_DB=$LINKDB
         REAL_READY=0
         return 1
     fi
@@ -200,6 +232,7 @@ real_db_end() {
         if is_mounted_at "$REAL_MNT"; then log "nao consegui desmontar alias $REAL_MNT"; fi
     fi
     REAL_READY=0
+    REAL_DB=$LINKDB
     return 0
 }
 
@@ -424,6 +457,15 @@ ipt_chain_rules() { # $1=bin $2=chain -> 0 se existe e tem regras
     "$1" -S "$2" >/dev/null 2>&1
 }
 
+ipt_family_supported() { # $1=bin -> true se tabela filter responde
+    command -v "$1" >/dev/null 2>&1 || return 1
+    "$1" -t filter -L -n >/dev/null 2>&1
+}
+
+ipt_has_string_rules() { # $1=bin $2=chain
+    "$1" -S "$2" 2>/dev/null | grep -q -- '-m string' 2>/dev/null
+}
+
 ipt_chain_exists() { # $1=bin $2=chain
     "$1" -S "$2" >/dev/null 2>&1
 }
@@ -436,50 +478,95 @@ ipt_rules_count() { # $1=bin $2=chain
     "$1" -S "$2" 2>/dev/null | grep -c '^-A' 2>/dev/null || true
 }
 
-ipt_hits() { # $1=bin $2=chain: pacotes barrados pelas regras de hostname (REJECT, exceto sinkhole 127.0.0.2)
-    "$1" -L "$2" -n -v -x 2>/dev/null | awk 'NR>2 && $1 ~ /^[0-9]+$/ && $3 == "REJECT" && $0 !~ /127\.0\.0\.2/ {s+=$1} END{print s+0}'
+ipt_hits() { # $1=bin $2=chain: pacotes barrados (DROP/REJECT, exceto sinkhole 127.0.0.2)
+    "$1" -L "$2" -n -v -x 2>/dev/null | awk 'NR>2 && $1 ~ /^[0-9]+$/ && ($3 == "REJECT" || $3 == "DROP") && $0 !~ /127\.0\.0\.2/ {s+=$1} END{print s+0}'
 }
 
-ipt_apply_one() { # $1=bin $2=chain $3=v4|v6
+fw_add_rule() { # $1=bin $2=chain $3=use_reject $4=reject_with $5...=spec
+    bin="$1"; chain="$2"; use_reject="$3"; rw="$4"; shift 4
+    if [ "$use_reject" = "1" ]; then
+        "$bin" -A "$chain" "$@" -j REJECT --reject-with "$rw" 2>/dev/null
+    else
+        "$bin" -A "$chain" "$@" -j DROP 2>/dev/null
+    fi
+}
+
+ipt_apply_one() { # $1=bin $2=chain $3=v4|v6 ; retorna 0 se aplicou/pulou com seguranca
     bin="$1"; chain="$2"; fam="$3"
-    command -v "$bin" >/dev/null 2>&1 || return 1
+    ipt_family_supported "$bin" || return 1
     "$bin" -N "$chain" 2>/dev/null || true
     "$bin" -F "$chain" 2>/dev/null || { log "$bin: falha ao limpar $chain"; return 1; }
-    # 127.0.0.2 e' o sinkhole DNS: rejeita rapido sem tocar em servicos locais
+
+    # Capacidades do kernel/iptables desta build (15.0.4 vs 15.3.4):
+    # 1) match string (payload SNI/Host/QUIC); 2) target REJECT (senao DROP).
+    has_string=0
+    if "$bin" -A "$chain" -p tcp --dport 80 -m string --algo bm --string miragem-privacy-probe -j DROP 2>/dev/null; then
+        has_string=1
+    fi
+    "$bin" -F "$chain" 2>/dev/null || { log "$bin: falha ao limpar probe string $chain"; return 1; }
+    use_reject=0
+    if "$bin" -A "$chain" -j REJECT 2>/dev/null; then
+        use_reject=1
+    fi
+    "$bin" -F "$chain" 2>/dev/null || { log "$bin: falha ao limpar probe reject $chain"; return 1; }
+    if [ "$use_reject" = "1" ]; then
+        if [ "$fam" = "v4" ]; then
+            reject_tcp="tcp-reset"; reject_udp="icmp-port-unreachable"
+        else
+            reject_tcp="tcp-reset"; reject_udp="icmp6-port-unreachable"
+        fi
+    else
+        reject_tcp="tcp-reset"; reject_udp="icmp-port-unreachable"
+        log "$bin: target REJECT indisponivel; usando DROP"
+    fi
+
+    # Sem match string nao existe bloqueio de payload seguro: IPv6 nao tem
+    # sinkhole dedicado (::1 e' loopback), entao e' pulado sem falhar. IPv4
+    # degrada para modo sinkhole_only (RETURN allowlist + bloqueio 127.0.0.2).
+    if [ "$fam" = "v6" ] && [ "$has_string" = "0" ]; then
+        ipt_remove_one "$bin" "$chain" >/dev/null 2>&1 || true
+        log "$bin: match string indisponivel; IPv6 pulado (sem bloqueio de payload seguro)"
+        return 0
+    fi
+    if [ "$has_string" = "0" ]; then
+        log "$bin: match string indisponivel; IPv4 em modo sinkhole_only (hosts/DNS/LinkDB seguem ativos)"
+    fi
+
+    # 127.0.0.2 e' o sinkhole DNS: bloqueia sem tocar em servicos locais
     if [ "$fam" = "v4" ]; then
-        "$bin" -A "$chain" -d 127.0.0.2/32 -j REJECT --reject-with icmp-port-unreachable 2>/dev/null || true
+        if ! fw_add_rule "$bin" "$chain" "$use_reject" "$reject_udp" -d 127.0.0.2/32; then
+            log "$bin: falha regra sinkhole"; ipt_remove_one "$bin" "$chain" >/dev/null 2>&1 || true; return 1
+        fi
         for net in 127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 224.0.0.0/4 255.255.255.255/32; do
-            "$bin" -A "$chain" -d "$net" -j RETURN 2>/dev/null || true
+            "$bin" -A "$chain" -d "$net" -j RETURN 2>/dev/null || { log "$bin: falha RETURN $net"; ipt_remove_one "$bin" "$chain" >/dev/null 2>&1 || true; return 1; }
         done
     else
         for net in ::1/128 fe80::/10 fc00::/7 ff00::/8; do
-            "$bin" -A "$chain" -d "$net" -j RETURN 2>/dev/null || true
+            "$bin" -A "$chain" -d "$net" -j RETURN 2>/dev/null || { log "$bin: falha RETURN $net"; ipt_remove_one "$bin" "$chain" >/dev/null 2>&1 || true; return 1; }
         done
     fi
-    for pat in $PATTERNS; do
-        if ! "$bin" -A "$chain" -p tcp --dport 80 -m string --algo bm --string "$pat" -j REJECT --reject-with tcp-reset 2>/dev/null; then
-            log "$bin: falha regra tcp/80 $pat"; return 1
-        fi
-        if ! "$bin" -A "$chain" -p tcp --dport 443 -m string --algo bm --string "$pat" -j REJECT --reject-with tcp-reset 2>/dev/null; then
-            log "$bin: falha regra tcp/443 $pat"; return 1
-        fi
-        if [ "$fam" = "v4" ]; then
-            if ! "$bin" -A "$chain" -p udp --dport 443 -m string --algo bm --string "$pat" -j REJECT --reject-with icmp-port-unreachable 2>/dev/null; then
-                log "$bin: falha regra udp/443 $pat"; return 1
+    if [ "$has_string" = "1" ]; then
+        for pat in $PATTERNS; do
+            if ! fw_add_rule "$bin" "$chain" "$use_reject" "$reject_tcp" -p tcp --dport 80 -m string --algo bm --string "$pat"; then
+                log "$bin: falha regra tcp/80 $pat"; ipt_remove_one "$bin" "$chain" >/dev/null 2>&1 || true; return 1
             fi
-        else
-            if ! "$bin" -A "$chain" -p udp --dport 443 -m string --algo bm --string "$pat" -j REJECT --reject-with icmp6-port-unreachable 2>/dev/null; then
-                log "$bin: falha regra udp6/443 $pat"; return 1
+            if ! fw_add_rule "$bin" "$chain" "$use_reject" "$reject_tcp" -p tcp --dport 443 -m string --algo bm --string "$pat"; then
+                log "$bin: falha regra tcp/443 $pat"; ipt_remove_one "$bin" "$chain" >/dev/null 2>&1 || true; return 1
             fi
-        fi
-    done
-    ipt_jump_exists "$bin" "$chain" || "$bin" -I OUTPUT 1 -j "$chain" 2>/dev/null || { log "$bin: falha jump OUTPUT"; return 1; }
+            if ! fw_add_rule "$bin" "$chain" "$use_reject" "$reject_udp" -p udp --dport 443 -m string --algo bm --string "$pat"; then
+                log "$bin: falha regra udp/443 $pat"; ipt_remove_one "$bin" "$chain" >/dev/null 2>&1 || true; return 1
+            fi
+        done
+    fi
+    if ! ipt_jump_exists "$bin" "$chain"; then
+        "$bin" -I OUTPUT 1 -j "$chain" 2>/dev/null || { log "$bin: falha jump OUTPUT"; ipt_remove_one "$bin" "$chain" >/dev/null 2>&1 || true; return 1; }
+    fi
     ipt_jump_exists "$bin" "$chain"
 }
 
 ipt_remove_one() { # $1=bin $2=chain
     bin="$1"; chain="$2"
-    command -v "$bin" >/dev/null 2>&1 || return 0
+    ipt_family_supported "$bin" || return 0
     n=0
     while [ "$n" -lt 8 ] && "$bin" -D OUTPUT -j "$chain" 2>/dev/null; do
         n=$((n + 1))
@@ -509,17 +596,44 @@ read_pref() {
 print_status() {
     pref=$(read_pref)
     sr=false; superroot_ok && sr=true
+    v4sup=false; ipt_family_supported iptables && v4sup=true
+    v6sup=false; ipt_family_supported ip6tables && v6sup=true
     ipt4=false; ipt6=false; r4=0; r6=0; h4=0; h6=0
-    if command -v iptables >/dev/null 2>&1 && ipt_chain_exists iptables "$CHAIN" && ipt_jump_exists iptables "$CHAIN"; then
-        ipt4=true; r4=$(ipt_rules_count iptables "$CHAIN"); h4=$(ipt_hits iptables "$CHAIN")
+    if [ "$v4sup" = "true" ] && ipt_chain_exists iptables "$CHAIN" && ipt_jump_exists iptables "$CHAIN"; then
+        r4=$(ipt_rules_count iptables "$CHAIN"); h4=$(ipt_hits iptables "$CHAIN")
+        [ "${r4:-0}" -gt 0 ] && ipt4=true
     fi
-    if command -v ip6tables >/dev/null 2>&1 && ipt_chain_exists ip6tables "$CHAIN6" && ipt_jump_exists ip6tables "$CHAIN6"; then
-        ipt6=true; r6=$(ipt_rules_count ip6tables "$CHAIN6"); h6=$(ipt_hits ip6tables "$CHAIN6")
+    if [ "$v6sup" = "true" ] && ipt_chain_exists ip6tables "$CHAIN6" && ipt_jump_exists ip6tables "$CHAIN6"; then
+        r6=$(ipt_rules_count ip6tables "$CHAIN6"); h6=$(ipt_hits ip6tables "$CHAIN6")
+        [ "${r6:-0}" -gt 0 ] && ipt6=true
     fi
+    fw_mode="inactive"; fw_payload=false; fw_target="none"
+    if [ "$ipt4" = "true" ]; then
+        if ipt_has_string_rules iptables "$CHAIN"; then
+            fw_mode="payload"; fw_payload=true
+        else
+            fw_mode="sinkhole_only"
+        fi
+        if iptables -S "$CHAIN" 2>/dev/null | grep -q -- '-j REJECT'; then
+            fw_target="reject"
+        elif iptables -S "$CHAIN" 2>/dev/null | grep -q -- '-j DROP'; then
+            fw_target="drop"
+        fi
+    fi
+    limjson=""
+    if [ "$fw_mode" = "sinkhole_only" ]; then limjson="\"firewall_payload_unavailable\""; fi
+    if [ "$v6sup" = "false" ]; then
+        [ -n "$limjson" ] && limjson="$limjson,"
+        limjson="${limjson}\"ipv6_unavailable\""
+    elif [ "$ipt4" = "true" ] && [ "$ipt6" = "false" ]; then
+        [ -n "$limjson" ] && limjson="$limjson,"
+        limjson="${limjson}\"ipv6_not_applied\""
+    fi
+    limited=false; [ -n "$limjson" ] && limited=true
     sh=false; is_ours_mount "$SYS_HOSTS" && sh=true
     dh=false; is_ours_mount "$DNS_HOSTS" && dh=true
     dm=false; dnsmasq_alive && dm=true
-    # LinkDB: le a copia overlay e o arquivo yaffs real via alias temporario.
+    # LinkDB: le a copia overlay e o arquivo yaffs real (direto ou via alias).
     real_acc=0
     if real_db_begin; then real_acc=1; fi
     lres=$(linkdb_matches 2>/dev/null || true)
@@ -554,9 +668,9 @@ print_status() {
         djson="$djson\"$(jesc "$d")\""
     done
     rpm=$((r4 + r6)); hpm=$((h4 + h6))
-    printf '{"ok":true,"applied":%s,"pref":"%s","state":"%s","superroot":%s,"firewall":{"v4":%s,"v6":%s,"rules":%s,"hits":%s},"dns":{"system_hosts":%s,"dnsmasq_hosts":%s,"dnsmasq":%s},"linkdb":{"ok":%s,"matched":%s,"total":%s,"overlay_ok":%s,"real_ok":%s,"persisted":%s,"overlay_matched":%s,"real_matched":%s,"real_access":%s},"counts":{"domains":%s,"patterns":%s},"domains":[%s],"timestamp":%s}\n' \
-        "$applied" "$pref" "$state" "$sr" \
-        "$ipt4" "$ipt6" "$rpm" "$hpm" \
+    printf '{"ok":true,"applied":%s,"pref":"%s","state":"%s","superroot":%s,"limited":%s,"limitations":[%s],"firewall":{"v4":%s,"v6":%s,"rules":%s,"hits":%s,"mode":"%s","payload":%s,"target":"%s","v4_supported":%s,"v6_supported":%s},"dns":{"system_hosts":%s,"dnsmasq_hosts":%s,"dnsmasq":%s},"linkdb":{"ok":%s,"matched":%s,"total":%s,"overlay_ok":%s,"real_ok":%s,"persisted":%s,"overlay_matched":%s,"real_matched":%s,"real_access":%s},"counts":{"domains":%s,"patterns":%s},"domains":[%s],"timestamp":%s}\n' \
+        "$applied" "$pref" "$state" "$sr" "$limited" "$limjson" \
+        "$ipt4" "$ipt6" "$rpm" "$hpm" "$fw_mode" "$fw_payload" "$fw_target" "$v4sup" "$v6sup" \
         "$sh" "$dh" "$dm" \
         "$lb" "$both" "$ltot" "$ov_bool" "$real_bool" "$real_bool" \
         "$om" "$rm" "$acc_bool" \
@@ -576,7 +690,12 @@ do_apply() {
     bind_file "$RUN_HOSTS" "$DNS_HOSTS" || rc=1
     dnsmasq_hup || { log "dnsmasq HUP falhou"; }
     ipt_apply_one iptables "$CHAIN" v4 || { log "iptables v4 falhou"; rc=1; }
-    ipt_apply_one ip6tables "$CHAIN6" v6 || { log "ip6tables v6 falhou"; rc=1; }
+    if ipt_family_supported ip6tables; then
+        ipt_apply_one ip6tables "$CHAIN6" v6 || { log "ip6tables v6 falhou"; rc=1; }
+    else
+        ipt_remove_one ip6tables "$CHAIN6" || true
+        log "ip6tables indisponivel (tabela IPv6 ausente); IPv6 pulado"
+    fi
     if [ "$rc" = "0" ]; then
         write_pref 1
         log "apply: ok"

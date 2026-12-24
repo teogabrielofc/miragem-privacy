@@ -21,6 +21,19 @@ firmware e sem reboot proposital.
   `/dev/mtdblock3`) e continuam aplicadas após reboot, sem desmontar o overlay
   do `apps.sh`. Firewall e hosts/DNS continuam de sessão/RAM.
 
+> **Atualização 2026-12-24 — hotfix pós-1.0.2 para Roku OS 15.3.4 (build
+> 2402), sem bump/tag/release:** o `privacy.sh` da raiz foi corrigido para
+> detectar capacidades do kernel e degradar com segurança (IPv4
+> `sinkhole_only` quando `xt_string`/`REJECT` não existem, IPv6 pulado quando
+> `ip6_tables` não existe, LinkDB direto quando não há overlay). Arquivo:
+> **28.253 B**, md5 **`083f84e817d131235b43662eb94db944`**. O
+> `dist/miragem-privacy.zip` 1.0.2 publicado continua **inalterado** (embute o
+> agente 1.0.2 antigo, md5 `7cf98ea4...`); o script corrigido foi aplicado à
+> TV 15.3.4 em `192.168.18.76` e precisa entrar em uma **nova release** para
+> ser embutido no pacote/app. O app 1.0.1 instalado nessa TV envia o script
+> embutido no pacote ao `/api/tweaks/run`; o botão do app só usará o agente
+> corrigido depois de atualizar o app (sem rebuild/reboot feitos nesta rodada).
+
 Este app **não bloqueia todo o tráfego**. Ele bloqueia coleta/ACR/telemetria/
 anúncios/voz/atualização automática do Roku OS e mantém apps de streaming,
 Loja, casting local, ECP, manager, SSH/shell e a rede local funcionando.
@@ -71,12 +84,29 @@ AdIdTrackingDisabled=false, HbbTVDoNotTrack vazio, Bluetooth/AutoUpdate=true),
 enquanto o overlay já estava com os flags aplicados pela 1.0.1.
 
 O `privacy.sh`:
-- cria o alias somente quando precisa ler/gravar LinkDB real;
-- valida via `/proc/self/mountinfo` que o alias é `yaffs` de `/dev/mtdblock3`;
+- primeiro verifica em `/proc/self/mountinfo` se existe um mount overlay
+  próprio em `/nvram/system.conf.db` (`linkdb_overlay_present`). **Se não
+  existe** (caso da 15.3.4 build 2402 validada, sem overlay ativo),
+  `REAL_DB=$LINKDB` e opera direto em `/nvram/system.conf.db` (arquivo yaffs
+  real), sem alias;
+- só quando há overlay monta o alias e usa
+  `$REAL_MNT/system.conf.db` como DB real, validando via `/proc/self/mountinfo`
+  que o alias é `yaffs` de `/dev/mtdblock3`;
 - desmonta **somente** esse alias temporário
   (`umount /tmp/miragem/privacy/nvram-real`) num `trap EXIT INT TERM HUP`;
 - nunca desmonta `/nvram/system.conf.db`, `/etc/hosts` ou
   `/var/run/dnsmasq/etc/hosts`.
+
+**Por que o LinkDB aparecia 10/11 na 15.3.4:** sem overlay, o alias era
+desnecessário e `linkdbedit` operando pelo caminho do alias e pelo caminho
+canônico `/nvram/system.conf.db` (mesmo inode, locks `.gctmp` derivados do
+caminho em `/tmp/lock...` e cache de leitura) mostrou visões divergentes: a
+cópia real/overlay recebia a escrita por um caminho e a leitura pelo caminho
+usado no status via o valor antigo (`Bluetooth/AutoUpdate=true`), gerando
+`matched=10/11`, `overlay_ok=false`, `real_ok=false`. A correção usa o
+caminho direto quando não há overlay; o backup original
+(`/nvram/miragem/privacy/backup/linkdb.tsv`, 11 linhas) foi preservado e a
+validação final ficou 11/11 nos dois caminhos (`persisted=true`).
 
 ### 1.3 Agente root (`privacy.sh`)
 
@@ -90,16 +120,34 @@ O `privacy.sh`:
      `/miragem/privacy/hosts` e reenvia `SIGHUP`.
 2. **Firewall (sessão/RAM; iptables/ip6tables legados do kernel)**
    - Cadeias próprias `MIRAGEM_PRIVACY` (IPv4) e `MIRAGEM_PRIVACY6` (IPv6) em
-     `OUTPUT` (jump idempotente).
+     `OUTPUT` (jump idempotente; `apply` sempre faz flush/recria a cadeia,
+     consertando cadeia parcial).
    - Libera (RETURN) loopback, `10/8`, `172.16/12`, `192.168/16`,
      `169.254/16`, multicast/link-local (`224/4`, `ff00::/8`, etc.) e rejeita
      rapidamente o sinkhole `127.0.0.2`.
-   - Rejeita payloads contendo os padrões de hostname em TCP 80/443 e QUIC UDP
-     443 (`-m string --algo bm`, `REJECT --reject-with tcp-reset` /
-     `icmp-port-unreachable` / `icmp6-port-unreachable`). São 72 regras (36
-     v4 + 36 v6) para os 10 padrões.
+   - **Modo completo (ex.: 15.0.4):** com `-m string --algo bm` e target
+     `REJECT` disponíveis, rejeita payloads contendo os padrões de hostname em
+     TCP 80/443 e QUIC UDP 443 (`REJECT --reject-with tcp-reset` /
+     `icmp-port-unreachable` / `icmp6-port-unreachable`): 72 regras (36 v4 +
+     36 v6) para os 10 padrões, em IPv4 e IPv6.
+   - **Capacidades e degradação segura (15.3.4 build 2402):** antes de montar
+     as regras o script testa `iptables -t filter -L`, adiciona uma regra
+     probe com `-m string` e uma com `-j REJECT` na cadeia (e limpa em
+     seguida). Se `REJECT` não existir, usa `DROP`; se `xt_string` não existir,
+     IPv4 entra em **`sinkhole_only`** (RETURN da allowlist + `DROP`/`REJECT`
+     de `127.0.0.2`, 8 regras, sem SNI/QUIC) e IPv6 é pulado; se
+     `ip6tables`/tabela IPv6 não existir, IPv6 é pulado sem falhar o `apply`.
+     Evidência na 15.3.4: `iptables v1.4.21`, `/proc/net/ip_tables_matches` só
+     `mac/conntrack/icmp/udplite/udp/tcp`; regra `-m string`/`-m u32`/`-m
+     bpf`/`-m multiport` falha com `No chain/target/match by that name`;
+     `-j REJECT`/`LOG`/`MARK` falham igualmente; `-j DROP` funciona;
+     `ip6tables` falha com `modprobe ip6_tables not found`/`Table does not
+     exist` (`/proc/net/ip_tables_names` só `nat`/`filter`).
 3. **LinkDB (PERSISTENTE no NVRAM real + cópia overlay da sessão)**
-   - Chaves oficiais (whitelist `/etc/system.conf.whitelist`):
+   - Em 15.3.4 sem overlay, grava direto em `/nvram/system.conf.db` (yaffs
+     real); com overlay, grava no DB real via bind alias **e** na cópia
+     overlay `/nvram/system.conf.db`. Chaves oficiais (whitelist
+     `/etc/system.conf.whitelist`):
      | Chave | Valor aplicado | Efeito pretendido |
      |---|---|---|
      | `ACR/Enabled` | `false` | desliga ACR |
@@ -132,8 +180,18 @@ O `privacy.sh`:
      `linkdb.matched/total` = chaves que conferem nos dois; campos extras
      `overlay_ok`, `real_ok`, `persisted` (= real completo), `overlay_matched`,
      `real_matched`, `real_access`. O parser do app (`ok/matched/total`)
-     continua compatível. `applied` só é `true` com firewall v4+v6, hosts
-     sistema+dnsmasq, dnsmasq vivo e `linkdb.ok`.
+     continua compatível. `applied` só é `true` com firewall IPv4 presente
+     (cadeia com regras, mesmo em `sinkhole_only`), hosts sistema+dnsmasq,
+     dnsmasq vivo e `linkdb.ok`; IPv6 indisponível não bloqueia `applied`.
+   - **Status honesto de capacidades (15.3.4):** o JSON ganhou
+     `limited` (bool), `limitations` (lista, ex.:
+     `["firewall_payload_unavailable","ipv6_unavailable"]`) e
+     `firewall.mode` (`payload`/`sinkhole_only`/`inactive`), `payload`,
+     `target` (`reject`/`drop`/`none`), `v4_supported`, `v6_supported`. O
+     `state` continua `active` quando `applied=true` (hosts/DNS/LinkDB e
+     firewall IPv4 sinkhole estão ativos), mas `limited=true` e os campos de
+     firewall deixam explícita a ausência de bloqueio SNI/QUIC e/ou IPv6.
+     Sem firewall IPv4 (cadeia ausente/vazia) `applied=false`/`partial`.
    - **Persistência do agente:** `apply`/`restore`/`linkdb-*` copiam o script
      em execução para `/nvram/miragem/privacy/privacy.sh` (para o hook de
      remoção do `apps.sh`).
@@ -285,6 +343,24 @@ internos seguros (`linkdb-apply`/`linkdb-restore`), sem desmontar
 
 ## 6. Limitações e riscos
 
+- **Roku OS 15.3.4 build 2402 (kernel 4.9.118):** o kernel não oferece os
+  matches `xt_string`/`u32`/`bpf`/`multiport` nem o target `REJECT`, e
+  `ip6tables` não tem tabela IPv6. O firewall IPv4 fica em modo
+  **`sinkhole_only`** (8 regras: 7 `RETURN` + `DROP 127.0.0.2/32`), sem
+  bloqueio por SNI/Host/QUIC; IPv6 não é filtrado. A proteção efetiva nessa
+  build vem de **hosts/DNS sinkhole** (16 domínios → `127.0.0.2`/`::1`) +
+  **LinkDB persistente** (11/11) + firewall sinkhole. O status expõe
+  `limited=true`, `limitations=["firewall_payload_unavailable","ipv6_unavailable"]`,
+  `firewall.mode="sinkhole_only"`, `firewall.payload=false`,
+  `firewall.v6_supported=false`. Apps que usem DoH/DoT/IP fixo ou domínios
+  novos fora da lista não são contidos nessa build.
+- **App instalado 1.0.1 vs. script persistido:** nesta rodada a TV ficou com
+  Privacy 1.0.1 instalado (sem bump/rebuild), `enabled=1`, script persistido
+  corrigido em `/nvram/miragem/privacy/privacy.sh` (md5 `083f84e8...`) e
+  estado aplicado; porém o botão do app envia o `data/privacy.sh` embutido no
+  pacote antigo, então uma **nova release** (com o `privacy.sh` corrigido no
+  ZIP) é necessária para que o app use o fallback 15.3.4 ao reaplicar/restaurar
+  pela UI. O hook de remoção usa o script persistido.
 - **Persistência:** o **LinkDB** persiste no NVRAM real (yaffs). Firewall,
   hosts/DNS, dnsmasq e root+superroot são de **sessão/RAM** e resetam no
   reboot; o app reaplica firewall/hosts ao abrir. Não foi possível confirmar
@@ -320,6 +396,43 @@ internos seguros (`linkdb-apply`/`linkdb-restore`), sem desmontar
   inesperadamente 2x (uma durante restore, outra em tentativa de re-root);
   não foram reproduzidos após recuperação.
 
+## 6.1 Validação ao vivo na TV 15.3.4 build 2402 (2026-12-23/24, sem reboot)
+
+TV H536X `192.168.18.76`, OS `15.3.4` build `2402`, kernel 4.9.118
+`DDG.34E02402A_@20260822_18:59`, root/superroot ativos (`grsec 0 0`), root
+persistente V2 intacto (`ENABLED`, `attempts=0`), manager/SSH ativos, sem
+reboot/flash/MTD.
+
+1. **Diagnóstico:** `iptables -m string`/`u32`/`bpf`/`multiport` e `-j REJECT`
+   falham (`No chain/target/match by that name`); `-j DROP` e
+   `state/conntrack/tcp/udp/icmp/mac` funcionam; `ip6tables -L` falha
+   (`ip6_tables`/`Table does not exist`), `/proc/net/ip_tables_matches` só tem
+   `mac/conntrack/icmp/udplite/udp/tcp`.
+2. **LinkDB:** sem overlay em `/nvram/system.conf.db`; o modo direto corrigiu
+   a divergência de leitura do alias; `apply` gravou/confirmou as 11 chaves
+   (incluindo `Bluetooth/AutoUpdate=false`), preservando o backup
+   `linkdb.tsv` (11 linhas, md5 `db0f15a4...`). `linkdb.ok=true`,
+   `matched=11/11`, `overlay_ok=true`, `real_ok=true`, `persisted=true`,
+   `real_access=true`.
+3. **`apply` #1/#2 (idempotente):** rc 0; `applied=true`, `state=active`,
+   `pref=on`, `enabled=1`, `meta enabled=1`; IPv4 `MIRAGEM_PRIVACY` com 8
+   regras (`sinkhole_only`, `target=drop`), jump em `OUTPUT` = 1, IPv6 pulado
+   (`v6_supported=false`); hosts sistema e dnsmasq com 32 entradas
+   (`16 domínios × 2`), dnsmasq vivo; backup e script persistido sem mudança
+   entre reaplicações, sem aliases remanescentes (`nvram-real` = 0).
+4. **Status final:** `{"ok":true,"applied":true,"pref":"on","state":"active",
+   "superroot":true,"limited":true,"limitations":["firewall_payload_unavailable",
+   "ipv6_unavailable"],"firewall":{"v4":true,"v6":false,"rules":8,"hits":0,
+   "mode":"sinkhole_only","payload":false,"target":"drop","v4_supported":true,
+   "v6_supported":false},"dns":{"system_hosts":true,"dnsmasq_hosts":true,
+   "dnsmasq":true},"linkdb":{"ok":true,"matched":11,"total":11,
+   "overlay_ok":true,"real_ok":true,"persisted":true,"overlay_matched":11,
+   "real_matched":11,"real_access":true},"counts":{"domains":16,"patterns":10}}`
+   (domínios omitidos aqui).
+5. **Testes locais:** `sh -n privacy.sh` ok; `node --test
+   tests/privacy-app.test.mjs` 4/4 ok; ZIP 1.0.2 publicado inalterado
+   (`339.865 B`, md5 `8da7fbcc...`, data/privacy.sh md5 `7cf98ea4...`).
+
 ## 7. Arquivos
 
 - `manifest`, `source/main.brs`, `components/PrivacyScene.*`,
@@ -327,7 +440,9 @@ internos seguros (`linkdb-apply`/`linkdb-restore`), sem desmontar
 - `images/`, `make_assets.py`, `screenshots/` — assets/UI.
 - `package.py` — empacota `dist/miragem-privacy.zip` com `privacy.sh` em
   `data/privacy.sh` (self-contained).
-- `privacy.sh` — agente root (fonte do `data/privacy.sh`).
+- `privacy.sh` — agente root (fonte do `data/privacy.sh`; hotfix 15.3.4
+  pós-1.0.2: 28.253 B, md5 `083f84e817d131235b43662eb94db944`, pendente de
+  nova release para entrar no pacote).
 - `docs/PRIVACY.md` — este documento.
 - `tests/privacy-app.test.mjs` — testes leves (mecanismo real, zip/hash).
 - `dist/miragem-privacy.zip` — artefato 1.0.2 (`339.865 B`, md5

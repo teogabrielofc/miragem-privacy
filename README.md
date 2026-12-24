@@ -15,6 +15,17 @@ Este repositório é **self-contained** (não depende do repo principal
   `9750563443ffd85401a05bd98fcd0c99398e72790bba78ca20879bcac4beb469`).
 - **Dependência:** manager `miragemd` em `127.0.0.1:8090` com
   `/api/tweaks/run` (root) e root+superroot de sessão.
+- **Hotfix pós-1.0.2 (2026-12-24, sem bump/tag/release):** `privacy.sh` na
+  raiz (**28.253 B**, md5 `083f84e817d131235b43662eb94db944`) ganhou detecção
+  de capacidades e degradação segura para **Roku OS 15.3.4 build 2402**:
+  IPv4 `sinkhole_only` quando `xt_string`/`REJECT` não existem, IPv6 pulado
+  quando falta `ip6_tables`, `DROP` no lugar de `REJECT`, LinkDB direto sem
+  overlay (corrige 10/11). O `dist/miragem-privacy.zip` 1.0.2 publicado ficou
+  inalterado; o script corrigido precisa de **nova release** para ser embutido
+  no pacote/app. Validado ao vivo na TV 15.3.4 (sem reboot/flash/MTD), estado
+  `applied=true/state=active/limited=true`, LinkDB 11/11, hosts/DNS ativos,
+  firewall IPv4 8 regras; app 1.0.1 instalado mantido (sem rebuild). Detalhes
+  e evidências em [`docs/PRIVACY.md`](docs/PRIVACY.md) §6.1 e §6.
 
 ## O que faz
 
@@ -25,7 +36,13 @@ Este repositório é **self-contained** (não depende do repo principal
 2. **Firewall (sessão/RAM):** cadeias `MIRAGEM_PRIVACY`/`MIRAGEM_PRIVACY6`
    em OUTPUT rejeitam SNI/Host/QUIC em texto claro (TCP 80/443, UDP 443)
    contendo os padrões dos domínios bloqueados; loopback, LAN, link-local e
-   multicast são liberados; o resto do tráfego segue normal.
+   multicast são liberados; o resto do tráfego segue normal. Em kernels sem
+   `xt_string`/`REJECT` (15.3.4 build 2402) o IPv4 degrada para
+   `sinkhole_only` (RETURN allowlist + `DROP 127.0.0.2/32`), usa `DROP` no
+   lugar de `REJECT` e pula IPv6 sem `ip6_tables`, sem falhar o apply; o
+   status expõe `mode/payload/target/v6_supported`, `limited` e
+   `limitations`. Em 15.0.4 o modo completo (payload v4+v6, `REJECT`) é
+   preservado.
 3. **LinkDB (PERSISTENTE no NVRAM real/yaffs):** lê e grava
    `/nvram/system.conf.db` real (yaffs `/dev/mtdblock3`) **sem desmontar o
    overlay de sessão do `apps.sh`**: cria um bind alias simples de `/nvram`
@@ -41,7 +58,9 @@ Este repositório é **self-contained** (não depende do repo principal
      alterar; não é sobrescrito em reaplicações e só é removido quando o
      restore devolve tudo ao original.
    - **Restore:** devolve as 11 chaves ao valor original no DB real e no
-     overlay (idempotente).
+     overlay (idempotente). Sem overlay em `/nvram/system.conf.db` (caso da
+     15.3.4), opera direto no arquivo yaffs real sem bind alias; com overlay
+     usa o alias temporário de `/nvram` validado no mountinfo.
    - Depois de um reboot, o LinkDB real continua com os flags aplicados; o
      firewall/hosts/DNS são de sessão e o app os reaplica ao abrir.
 4. **Preferência:** `/nvram/miragem/privacy/enabled` (`1`/`0`/ausente=auto).
@@ -64,8 +83,11 @@ flags de privacidade.
   **Atualizar status**; OK confirma, ↑↓ escolhe, Replay atualiza, Back sai.
 - O status JSON mantém `linkdb.ok/matched/total` (compatível com o parser do
   app) e adiciona `linkdb.overlay_ok`, `real_ok`, `persisted`,
-  `overlay_matched`, `real_matched`, `real_access`. `applied` só é `true`
-  quando firewall, hosts/DNS e LinkDB (overlay **e** real) estão completos.
+  `overlay_matched`, `real_matched`, `real_access`, além de `limited`,
+  `limitations` e `firewall.mode/payload/target/v4_supported/v6_supported`.
+  `applied` só é `true` quando firewall IPv4 tem regras (inclusive
+  `sinkhole_only`), hosts/DNS e LinkDB (overlay **e** real) estão completos;
+  `state=active` com `limited=true` explicita firewall degradado/IPv6 ausente.
 
 ## Estrutura
 

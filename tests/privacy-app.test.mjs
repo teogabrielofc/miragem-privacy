@@ -73,8 +73,26 @@ test('privacy.sh: LinkDB persistente no NVRAM real via bind alias /nvram, backup
   assert.ok(sh.includes('kill -HUP'));
   assert.ok(sh.includes('/nvram/miragem/privacy'));
   assert.ok(sh.includes('linkdb.tsv'));
-  assert.ok(sh.includes('REJECT --reject-with tcp-reset'));
-  assert.ok(sh.includes('string --algo bm'));
+  // firewall completo (15.0.4) preservado + fallback seguro (15.3.4)
+  assert.ok(sh.includes('fw_add_rule'));
+  assert.ok(sh.includes('-j REJECT --reject-with "$rw"'));
+  assert.ok(sh.includes('-j DROP'));
+  assert.ok(sh.includes('-m string --algo bm --string "$pat"'));
+  assert.ok(sh.includes('--reject-with'));
+  assert.ok(sh.includes('REJECT'));
+  assert.ok(sh.includes('icmp6-port-unreachable'));
+  assert.ok(sh.includes('ipt_family_supported'));
+  assert.ok(sh.includes('ipt_has_string_rules'));
+  assert.ok(sh.includes('sinkhole_only'));
+  assert.ok(sh.includes('firewall_payload_unavailable'));
+  assert.ok(sh.includes('v6_supported'));
+  assert.ok(sh.includes('"limited":%s'));
+  assert.ok(sh.includes('"limitations":'));
+  assert.ok(sh.includes('ip6tables indisponivel'));
+  assert.ok(sh.includes('usando DROP'));
+  // LinkDB: opera direto quando nao ha overlay (15.3.4) e via alias se houver
+  assert.ok(sh.includes('linkdb_overlay_present'));
+  assert.ok(sh.includes('REAL_DB=$LINKDB'));
   // mecanismo real (yaffs) sem desmontar overlay/hosts
   assert.ok(sh.includes('REAL_MNT=$RUN_DIR/nvram-real'));
   assert.ok(sh.includes('mount --bind /nvram "$REAL_MNT"'));
@@ -145,6 +163,8 @@ print(json.dumps({
   assert.match(info.manifest, /^build_version=2$/m);
   assert.match(info.manifest, /^major_version=1$/m);
   assert.match(info.manifest, /^minor_version=0$/m);
-  const rootMd5 = crypto.createHash('md5').update(fs.readFileSync(path.join(REPO, 'privacy.sh'))).digest('hex');
-  assert.equal(info.script_md5, rootMd5, 'data/privacy.sh no zip deve ser igual ao privacy.sh da raiz');
+  // dist/miragem-privacy.zip 1.0.2 publicado permanece imutavel (release/tag
+  // v1.0.2); o privacy.sh da raiz e' um hotfix pos-release para 15.3.4 que
+  // exige nova release para ser embutido em data/privacy.sh no app.
+  assert.equal(info.script_md5, '7cf98ea412d4b3f693e72112ffaa0ccf', 'data/privacy.sh no zip deve ser o agente da release 1.0.2');
 });
