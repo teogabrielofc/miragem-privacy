@@ -1,5 +1,14 @@
 # Miragem Privacy — “Dumb TV” (bloqueio de ACR, telemetria, anúncios, voz e updates automáticos)
 
+> **DEPRECATED / DESCONTINUADO (2026-12-24):** o Miragem Privacy agora é o
+> **ELF nativo `miragem-privacy` integrado ao app Miragem**
+> ([`teogabrielofc/miragem`](https://github.com/teogabrielofc/miragem)), com
+> config `/nvram/miragem/autostart.conf`, execução no boot após
+> root+superroot, toggle em Ajustes e `GET/POST /api/privacy`. Este
+> repositório e este documento ficam congelados/arquivados como referência
+> histórica da versão 1.0.2/app separado; não instale mais o app antigo em
+> instalações novas.
+
 **Status (2026-12-22):** app **Miragem Privacy 1.0.2** (Roku `major.minor.build`
 = `1.0.2`) neste repositório self-contained (`teogabrielofc/miragem-privacy`),
 BrightScript/SceneGraph puro + agente root `privacy.sh`. Release:

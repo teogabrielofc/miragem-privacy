@@ -1,3 +1,27 @@
+> **DEPRECATED / DESCONTINUADO (2026-12-24) — English below**
+>
+> O Miragem Privacy **não é mais distribuído como app Roku separado**. A
+> implementação ativa agora é o **Miragem Privacy ELF nativo integrado ao app
+> Miragem** no repositório
+> [`teogabrielofc/miragem`](https://github.com/teogabrielofc/miragem):
+> binário ARM `miragem-privacy`, config allowlist em
+> `/nvram/miragem/autostart.conf`, execução no boot após root+superroot
+> (`after_root.sh`), toggle em **Ajustes → Miragem Privacy** e manager
+> `GET/POST /api/privacy`.
+>
+> Este repositório fica **congelado/arquivado apenas como referência
+> histórica** da versão 1.0.2 e do `privacy.sh`; não instale mais o app
+> separado em instalações novas. O release `v1.0.2` e o código antigo
+> permanecem aqui para consulta/rollback.
+>
+> **English:** Miragem Privacy is deprecated as a standalone Roku app. The
+> active implementation is now the native `miragem-privacy` ELF integrated
+> into the Miragem app (`teogabrielofc/miragem`), configured via
+> `/nvram/miragem/autostart.conf`, launched after root+superroot at boot and
+> controlled from Settings and `/api/privacy`. This repository is frozen/
+> archived for historical reference only; do not install the standalone app
+> on new setups.
+
 # Miragem Privacy — app Roku “Dumb TV” (bloqueio de ACR/telemetria/updates)
 
 App separado do ecossistema Miragem, **BrightScript/SceneGraph puro** (sem
